@@ -1008,9 +1008,23 @@ class vLLMHttpServer:
 
         async def remote(*args: Any, **kwargs: Any) -> Any:
             reservation_id = uuid.uuid4().hex
-            decode_peer, server_id = await self._select_decode_peer_for_dispatch(
-                request_id, prompt_ids, reservation_id
-            )
+            decode_peer, server_id = None, None
+            if getattr(self, "_pd_router_enabled", False):
+                try:
+                    extra = {"prompt_ids": prompt_ids, "reservation_id": reservation_id}
+                    server_id, decode_peer = await self._pd_router.acquire_server.remote(
+                        request_id=request_id,
+                        **{name: value for name, value in extra.items() if name in self._pd_acquire_fields},
+                    )
+                except Exception as exc:  # Router failure must not break rollout.
+                    logger.warning("PD decode router failed; falling back to round-robin: %s", exc)
+                    decode_peer = None
+                else:
+                    if server_id not in self._pd_decode_peer_ids:
+                        raise RuntimeError(f"decode router returned unknown server: {server_id!r}")
+            if decode_peer is None:
+                server_id = None
+                decode_peer = self._select_decode_peer()
             try:
                 return await decode_peer.generate.remote(*args, **kwargs)
             finally:
@@ -1018,54 +1032,6 @@ class vLLMHttpServer:
 
         # _pd_dispatch calls decode_peer.generate.remote(...); match that interface lazily.
         return SimpleNamespace(generate=SimpleNamespace(remote=remote))
-
-    async def _acquire_decode_peer(
-        self, request_id: str, prompt_ids: list[int], reservation_id: str
-    ) -> tuple[ActorHandle, Optional[str]]:
-        """Ask the optional router for a decode peer; fall back to round-robin on failure."""
-        try:
-            extra = {"prompt_ids": prompt_ids, "reservation_id": reservation_id}
-            server_id, handle = await self._pd_router.acquire_server.remote(
-                request_id=request_id,
-                **{name: value for name, value in extra.items() if name in self._pd_acquire_fields},
-            )
-        except Exception as exc:  # Router failure must not break rollout.
-            logger.warning("PD decode router failed; falling back to round-robin: %s", exc)
-            return self._select_decode_peer(), None
-        if server_id not in self._pd_decode_peer_ids:
-            raise RuntimeError(f"decode router returned unknown server: {server_id!r}")
-        return handle, server_id
-
-    async def _select_decode_peer_for_dispatch(
-        self, request_id: str, prompt_ids: list[int], reservation_id: str
-    ) -> tuple[ActorHandle, Optional[str]]:
-        """Select a decode peer and keep enough state to release its reservation."""
-        if not getattr(self, "_pd_router_enabled", False):
-            return self._select_decode_peer(), None
-
-        acquire_task = asyncio.create_task(self._acquire_decode_peer(request_id, prompt_ids, reservation_id))
-        try:
-            return await asyncio.shield(acquire_task)
-        except asyncio.CancelledError:
-            # Cancelling an await on a Ray ObjectRef does not cancel the remote acquire.
-            # Wait for its result and release a reservation that may already be recorded.
-            async def release_after_acquire():
-                _, server_id = await acquire_task
-                await self._release_pd_decode_peer(server_id, reservation_id)
-
-            cleanup_task = asyncio.create_task(release_after_acquire())
-            # Repeated caller cancellation must not interrupt this cleanup.
-            while True:
-                try:
-                    await asyncio.shield(cleanup_task)
-                    break
-                except asyncio.CancelledError:
-                    if cleanup_task.cancelled():
-                        break
-                except Exception as exc:  # Preserve the caller's cancellation.
-                    logger.warning("PD decode router cancellation cleanup failed: %s", exc)
-                    break
-            raise
 
     async def _release_pd_decode_peer(self, server_id: Optional[str], reservation_id: str) -> None:
         """Release this call's reservation, if a router recorded one."""

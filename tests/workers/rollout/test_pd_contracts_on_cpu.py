@@ -840,12 +840,7 @@ def test_npu_router_setup_and_fallback(failure):
 def _load_routed_dispatch():
     methods = _load_functions(
         SERVER,
-        [
-            "_route_decode_peer",
-            "_acquire_decode_peer",
-            "_select_decode_peer_for_dispatch",
-            "_release_pd_decode_peer",
-        ],
+        ["_route_decode_peer", "_release_pd_decode_peer"],
         "vLLMHttpServer",
         SimpleNamespace=types.SimpleNamespace,
     )
@@ -870,8 +865,7 @@ def test_routed_decode_proxy_acquires_decodes_and_releases(error):
         _pd_decode_peer_ids={"d0"},
         _select_decode_peer=Mock(side_effect=AssertionError("unexpected fallback")),
     )
-    for name in ("_acquire_decode_peer", "_select_decode_peer_for_dispatch", "_release_pd_decode_peer"):
-        setattr(stub, name, types.MethodType(getattr(methods, name), stub))
+    stub._release_pd_decode_peer = types.MethodType(methods._release_pd_decode_peer, stub)
     proxy = methods._route_decode_peer(stub, "session", [1, 2, 3])
     call = lambda: asyncio.run(proxy.generate.remote([1, 2, 3], {"max_tokens": 20}, "turn_D", priority=7))
     if error:
@@ -890,7 +884,7 @@ def test_routed_decode_proxy_acquires_decodes_and_releases(error):
 
 def test_router_acquire_failure_falls_back_and_unknown_server_is_rejected():
     methods = _load_routed_dispatch()
-    fallback = object()
+    fallback = types.SimpleNamespace(generate=types.SimpleNamespace(remote=AsyncMock(return_value="fallback")))
     acquire = AsyncMock(side_effect=RuntimeError("router down"))
     release = AsyncMock()
     stub = types.SimpleNamespace(
@@ -904,73 +898,17 @@ def test_router_acquire_failure_falls_back_and_unknown_server_is_rejected():
         _pd_decode_peer_ids={"d0"},
         _select_decode_peer=Mock(return_value=fallback),
     )
-    for name in ("_acquire_decode_peer", "_select_decode_peer_for_dispatch", "_release_pd_decode_peer"):
-        setattr(stub, name, types.MethodType(getattr(methods, name), stub))
-    assert asyncio.run(methods._select_decode_peer_for_dispatch(stub, "session", [1], "r1")) == (fallback, None)
-    asyncio.run(methods._release_pd_decode_peer(stub, None, "r1"))
+    stub._release_pd_decode_peer = types.MethodType(methods._release_pd_decode_peer, stub)
+    proxy = methods._route_decode_peer(stub, "session", [1])
+    assert asyncio.run(proxy.generate.remote("decode")) == "fallback"
+    fallback.generate.remote.assert_awaited_once_with("decode")
     release.assert_not_awaited()
     assert stub._pd_router_enabled is True
 
     acquire.side_effect = None
     acquire.return_value = ("other", object())
     with pytest.raises(RuntimeError, match="unknown server"):
-        asyncio.run(methods._select_decode_peer_for_dispatch(stub, "session", [1], "r2"))
-
-
-def test_cancelled_acquire_waits_for_result_and_releases_once():
-    methods = _load_routed_dispatch()
-
-    async def run():
-        recorded, reply, releasing, release_reply = [asyncio.Event() for _ in range(4)]
-        reservations, tasks = {}, []
-        peer = object()
-
-        async def acquire(request_id, prompt_ids, reservation_id):
-            assert (request_id, prompt_ids) == ("session", [1])
-            reservations[reservation_id] = "d0"
-            recorded.set()
-            await reply.wait()
-            return "d0", peer
-
-        def remote_acquire(**kwargs):
-            task = asyncio.create_task(acquire(**kwargs))
-            tasks.append(task)
-            # Like a Ray ObjectRef: cancelling the waiter does not stop remote work.
-            return asyncio.shield(task)
-
-        async def release(server_id, reservation_id):
-            releasing.set()
-            await release_reply.wait()
-            assert reservations.pop(reservation_id) == server_id
-
-        stub = types.SimpleNamespace(
-            _pd_router=types.SimpleNamespace(
-                acquire_server=types.SimpleNamespace(remote=remote_acquire),
-                release_server=types.SimpleNamespace(remote=AsyncMock(side_effect=release)),
-            ),
-            _pd_router_enabled=True,
-            _pd_acquire_fields=["prompt_ids", "reservation_id"],
-            _pd_release_fields=["reservation_id"],
-            _pd_decode_peer_ids={"d0"},
-            _select_decode_peer=Mock(side_effect=AssertionError("unexpected fallback")),
-        )
-        for name in ("_acquire_decode_peer", "_select_decode_peer_for_dispatch", "_release_pd_decode_peer"):
-            setattr(stub, name, types.MethodType(getattr(methods, name), stub))
-        task = asyncio.create_task(methods._select_decode_peer_for_dispatch(stub, "session", [1], "reservation"))
-        await asyncio.wait_for(recorded.wait(), 1)
-        task.cancel("request cancelled")
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-        task.cancel()  # Repeated caller cancellation must not interrupt cleanup.
-        assert not tasks[0].cancelled()
-        reply.set()
-        await asyncio.wait_for(releasing.wait(), 1)
-        release_reply.set()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, 1)
-        assert reservations == {}
-
-    asyncio.run(run())
+        asyncio.run(methods._route_decode_peer(stub, "session", [1]).generate.remote("decode"))
 
 
 def test_router_cache_clear_failure_falls_back_but_keeps_release():
@@ -993,16 +931,15 @@ def test_router_cache_clear_failure_falls_back_but_keeps_release():
         _pd_decode_peer_ids={"d0"},
         _select_decode_peer=Mock(return_value=fallback),
     )
-    for name in ("_acquire_decode_peer", "_select_decode_peer_for_dispatch", "_release_pd_decode_peer"):
-        setattr(stub, name, types.MethodType(getattr(methods, name), stub))
+    stub._release_pd_decode_peer = types.MethodType(methods._release_pd_decode_peer, stub)
 
     async def run():
         await clear_method(stub)
-        selected = await methods._select_decode_peer_for_dispatch(stub, "session", [1], "new")
+        selected = methods._route_decode_peer(stub, "session", [1])
         await methods._release_pd_decode_peer(stub, "d0", "old-reservation")
         return selected
 
-    assert asyncio.run(run()) == (fallback, None)
+    assert asyncio.run(run()) is fallback
     clear.assert_awaited_once_with()
     acquire.assert_not_awaited()
     assert stub._pd_router is router

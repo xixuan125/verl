@@ -450,16 +450,6 @@ class _DispatchStub:
 
         return vLLMHttpServer._route_decode_peer(self, request_id, prompt_ids)
 
-    async def _acquire_decode_peer(self, request_id, prompt_ids, reservation_id):
-        from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
-
-        return await vLLMHttpServer._acquire_decode_peer(self, request_id, prompt_ids, reservation_id)
-
-    async def _select_decode_peer_for_dispatch(self, request_id, prompt_ids, reservation_id):
-        from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
-
-        return await vLLMHttpServer._select_decode_peer_for_dispatch(self, request_id, prompt_ids, reservation_id)
-
     async def _release_pd_decode_peer(self, server_id, reservation_id):
         from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
 
