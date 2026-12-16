@@ -38,6 +38,7 @@ REPLICA = "verl/workers/rollout/vllm/vllm_pd_replica.py"
 PORTS = "verl/workers/rollout/pd_ports.py"
 BASE_REPLICA = "verl/workers/rollout/replica.py"
 MANAGER = "verl/workers/rollout/llm_server.py"
+LLM_SERVER = MANAGER
 SGLANG_REPLICA = "verl/workers/rollout/sglang/sglang_pd_replica.py"
 
 
@@ -787,14 +788,12 @@ def test_peer_setup_without_an_enabled_router_needs_no_http_discovery(device, cu
     assert stub._pd_router_enabled is False
 
 
-@pytest.mark.parametrize("failure", [None, "build", "fields"])
+@pytest.mark.parametrize("failure", [None, "build"])
 def test_npu_router_setup_and_fallback(failure):
     router = types.SimpleNamespace(
         require_acquire_fields=_remote(lambda: ["prompt_ids", "reservation_id"]),
         require_release_fields=_remote(lambda: ["reservation_id"]),
     )
-    if failure == "fields":
-        router.require_acquire_fields = types.SimpleNamespace(remote=AsyncMock(side_effect=RuntimeError("bad fields")))
     captured = {}
 
     def fake_get_router_handle(servers, **kwargs):
@@ -810,6 +809,7 @@ def test_npu_router_setup_and_fallback(failure):
         get_device_name=lambda: "npu",
         get_router_handle=fake_get_router_handle,
         is_valid_ipv6_address=lambda host: ip_address(host).version == 6,
+        LLMServerClient=_load_functions(MANAGER, ["LLMServerClient"], rollout_trace_op=lambda f: f).LLMServerClient,
     ).set_pd_peer
     peers = [
         types.SimpleNamespace(get_server_address=_remote(lambda: ("127.0.0.1", 8101))),
@@ -831,9 +831,8 @@ def test_npu_router_setup_and_fallback(failure):
     assert captured["router_config_path"] == "/abs/decode-router.yaml"
     assert captured["full_determinism"] is True
     assert stub._pd_router is router
+    assert stub._pd_router_client._load_balancer is router
     assert stub._pd_router_enabled is True
-    assert stub._pd_acquire_fields == ["prompt_ids", "reservation_id"]
-    assert stub._pd_release_fields == ["reservation_id"]
     assert stub._pd_decode_peer_ids == {"http://127.0.0.1:8101", "http://[::1]:8102"}
 
 
@@ -852,6 +851,12 @@ def _load_routed_dispatch():
     return methods
 
 
+def _router_client(router):
+    return _load_functions(MANAGER, ["LLMServerClient"], rollout_trace_op=lambda f: f).LLMServerClient(
+        config=None, load_balancer_handle=router
+    )
+
+
 @pytest.mark.parametrize("error", [False, True])
 def test_routed_decode_proxy_acquires_decodes_and_releases(error):
     methods = _load_routed_dispatch()
@@ -859,14 +864,15 @@ def test_routed_decode_proxy_acquires_decodes_and_releases(error):
     peer = types.SimpleNamespace(generate=types.SimpleNamespace(remote=decode))
     acquire = AsyncMock(return_value=("d0", peer))
     release = AsyncMock()
+    router = types.SimpleNamespace(
+        require_acquire_fields=_remote(lambda: ["prompt_ids", "reservation_id"]),
+        require_release_fields=_remote(lambda: ["reservation_id"]),
+        acquire_server=types.SimpleNamespace(remote=acquire),
+        release_server=types.SimpleNamespace(remote=release),
+    )
     stub = types.SimpleNamespace(
-        _pd_router=types.SimpleNamespace(
-            acquire_server=types.SimpleNamespace(remote=acquire),
-            release_server=types.SimpleNamespace(remote=release),
-        ),
+        _pd_router_client=_router_client(router),
         _pd_router_enabled=True,
-        _pd_acquire_fields=["prompt_ids", "reservation_id"],
-        _pd_release_fields=["reservation_id"],
         _pd_decode_peer_ids={"d0"},
         _select_decode_peer=Mock(side_effect=AssertionError("unexpected fallback")),
     )
@@ -893,14 +899,15 @@ def test_router_acquire_failure_falls_back_and_unknown_server_is_rejected():
     fallback = object()
     acquire = AsyncMock(side_effect=RuntimeError("router down"))
     release = AsyncMock()
+    router = types.SimpleNamespace(
+        require_acquire_fields=_remote(lambda: ["prompt_ids", "reservation_id"]),
+        require_release_fields=_remote(lambda: ["reservation_id"]),
+        acquire_server=types.SimpleNamespace(remote=acquire),
+        release_server=types.SimpleNamespace(remote=release),
+    )
     stub = types.SimpleNamespace(
-        _pd_router=types.SimpleNamespace(
-            acquire_server=types.SimpleNamespace(remote=acquire),
-            release_server=types.SimpleNamespace(remote=release),
-        ),
+        _pd_router_client=_router_client(router),
         _pd_router_enabled=True,
-        _pd_acquire_fields=["prompt_ids", "reservation_id"],
-        _pd_release_fields=["reservation_id"],
         _pd_decode_peer_ids={"d0"},
         _select_decode_peer=Mock(return_value=fallback),
     )
@@ -943,14 +950,15 @@ def test_cancelled_acquire_waits_for_result_and_releases_once():
             await release_reply.wait()
             assert reservations.pop(reservation_id) == server_id
 
+        router = types.SimpleNamespace(
+            require_acquire_fields=_remote(lambda: ["prompt_ids", "reservation_id"]),
+            require_release_fields=_remote(lambda: ["reservation_id"]),
+            acquire_server=types.SimpleNamespace(remote=remote_acquire),
+            release_server=types.SimpleNamespace(remote=AsyncMock(side_effect=release)),
+        )
         stub = types.SimpleNamespace(
-            _pd_router=types.SimpleNamespace(
-                acquire_server=types.SimpleNamespace(remote=remote_acquire),
-                release_server=types.SimpleNamespace(remote=AsyncMock(side_effect=release)),
-            ),
+            _pd_router_client=_router_client(router),
             _pd_router_enabled=True,
-            _pd_acquire_fields=["prompt_ids", "reservation_id"],
-            _pd_release_fields=["reservation_id"],
             _pd_decode_peer_ids={"d0"},
             _select_decode_peer=Mock(side_effect=AssertionError("unexpected fallback")),
         )
@@ -980,16 +988,20 @@ def test_router_cache_clear_failure_falls_back_but_keeps_release():
     release = AsyncMock()
     clear = AsyncMock(side_effect=RuntimeError("router unavailable"))
     router = types.SimpleNamespace(
+        require_acquire_fields=_remote(lambda: ["prompt_ids", "reservation_id"]),
+        require_release_fields=_remote(lambda: ["reservation_id"]),
         acquire_server=types.SimpleNamespace(remote=acquire),
         release_server=types.SimpleNamespace(remote=release),
         clear_sticky_cache=types.SimpleNamespace(remote=clear),
     )
     fallback = object()
+    router_client = _router_client(router)
+    router_client._lb_require_acquire_fields = ["prompt_ids", "reservation_id"]
+    router_client._lb_require_release_fields = ["reservation_id"]
     stub = types.SimpleNamespace(
         _pd_router=router,
+        _pd_router_client=router_client,
         _pd_router_enabled=True,
-        _pd_acquire_fields=["prompt_ids", "reservation_id"],
-        _pd_release_fields=["reservation_id"],
         _pd_decode_peer_ids={"d0"},
         _select_decode_peer=Mock(return_value=fallback),
     )

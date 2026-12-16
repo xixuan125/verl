@@ -62,6 +62,7 @@ from verl.utils.profiler import (
 )
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
+from verl.workers.rollout.llm_server import LLMServerClient
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
 from verl.workers.rollout.router import get_router_handle
 from verl.workers.rollout.utils import (
@@ -198,9 +199,8 @@ class vLLMHttpServer:
         self._pd_prefill_engine_id: Optional[str] = None
         # Optional per-P decode router. Disabled means the existing round-robin path.
         self._pd_router: Any = None
+        self._pd_router_client: Any = None
         self._pd_router_enabled = False
-        self._pd_acquire_fields: list[str] = []
-        self._pd_release_fields: list[str] = []
         self._pd_decode_peer_ids: set[str] = set()
         self._pd_peer_idx: int = 0
         self._placement_group = placement_group
@@ -385,9 +385,8 @@ class vLLMHttpServer:
         self._pd_prefill_side_channel_port = prefill_side_channel_port
         self._pd_prefill_engine_id = prefill_engine_id
         self._pd_router = None
+        self._pd_router_client = None
         self._pd_router_enabled = False
-        self._pd_acquire_fields = []
-        self._pd_release_fields = []
         self._pd_decode_peer_ids = set()
 
         router_config_path = None
@@ -409,10 +408,6 @@ class vLLMHttpServer:
                 router_config_path=router_config_path,
                 full_determinism=getattr(self.config, "full_determinism", False),
             )
-            acquire_fields, release_fields = await asyncio.gather(
-                router.require_acquire_fields.remote(),
-                router.require_release_fields.remote(),
-            )
         except Exception as exc:  # Router failure must not block PD startup.
             logger.warning(
                 "PD decode router %r failed to build; falling back to round-robin: %s",
@@ -422,9 +417,8 @@ class vLLMHttpServer:
             return
 
         self._pd_router = router
+        self._pd_router_client = LLMServerClient(config=None, load_balancer_handle=router)
         self._pd_router_enabled = True
-        self._pd_acquire_fields = list(acquire_fields)
-        self._pd_release_fields = list(release_fields)
         self._pd_decode_peer_ids = set(decode_peer_ids)
         logger.info("PD decode selector: configured (candidates=%d)", len(decode_peers))
 
@@ -1024,10 +1018,10 @@ class vLLMHttpServer:
     ) -> tuple[ActorHandle, Optional[str]]:
         """Ask the optional router for a decode peer; fall back to round-robin on failure."""
         try:
-            extra = {"prompt_ids": prompt_ids, "reservation_id": reservation_id}
-            server_id, handle = await self._pd_router.acquire_server.remote(
-                request_id=request_id,
-                **{name: value for name, value in extra.items() if name in self._pd_acquire_fields},
+            server_id, handle = await self._pd_router_client._acquire_server(
+                request_id,
+                prompt_ids=prompt_ids,
+                reservation_id=reservation_id,
             )
         except Exception as exc:  # Router failure must not break rollout.
             logger.warning("PD decode router failed; falling back to round-robin: %s", exc)
@@ -1069,11 +1063,10 @@ class vLLMHttpServer:
 
     async def _release_pd_decode_peer(self, server_id: Optional[str], reservation_id: str) -> None:
         """Release this call's reservation, if a router recorded one."""
-        if self._pd_router is None or server_id is None:
+        if self._pd_router_client is None or server_id is None:
             return
         try:
-            fields = {"reservation_id": reservation_id} if "reservation_id" in self._pd_release_fields else {}
-            await self._pd_router.release_server.remote(server_id=server_id, **fields)
+            await self._pd_router_client._release_server(server_id, reservation_id=reservation_id)
         except Exception as exc:  # Release errors are non-fatal.
             logger.warning("PD decode router release failed: %s", exc)
 
