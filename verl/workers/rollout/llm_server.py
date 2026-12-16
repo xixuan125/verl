@@ -112,11 +112,12 @@ class LLMServerClient:
         fields = {name: extra[name] for name in self._lb_require_acquire_fields if name in extra}
         return await self._load_balancer.acquire_server.remote(request_id=request_id, **fields)
 
-    def _release_server(self, server_id: str, request_id: str | None = None, **extra: Any) -> Any:
-        # Outer generation callers keep this fire-and-forget; inner routers may await the returned ObjectRef.
-        pool = {"request_id": request_id, **extra}
+    def _release_server(self, server_id: str, request_id: str | None = None) -> None:
+        # Fire-and-forget: release is just a counter decrement, no need to await.
+        # Awaiting here risks blocking the finally clause if the LB actor is unresponsive.
+        pool = {"request_id": request_id}
         fields = {name: pool[name] for name in self._lb_require_release_fields if name in pool}
-        return self._load_balancer.release_server.remote(server_id=server_id, **fields)
+        self._load_balancer.release_server.remote(server_id=server_id, **fields)
 
     def _vllm_request_id(self, request_id: str) -> str:
         # request_id passed to vLLM. Default: a fresh uuid per turn so each turn

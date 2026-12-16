@@ -428,10 +428,9 @@ class _DispatchStub:
         self._pd_decode_peers = list(decode_peers)
         self._pd_decode_peer_ids = set(decode_peers)
         self._pd_router = router
-        from verl.workers.rollout.llm_server import LLMServerClient
-
-        self._pd_router_client = LLMServerClient(config=None, load_balancer_handle=router) if router else None
         self._pd_router_enabled = router is not None
+        self._pd_acquire_fields = ["prompt_ids", "reservation_id"]
+        self._pd_release_fields = ["reservation_id"]
         self._pd_peer_idx = 0
         # Used by _pd_dispatch to branch between NIXL (read kv_transfer_params
         # back from prefill) and Mooncake (construct it locally from prefill
@@ -521,8 +520,6 @@ def test_routed_decode_proxy_books_and_releases_reservation():
     router = MagicMock()
     peer = MagicMock()
     peer.generate.remote = AsyncMock(return_value="generated")
-    router.require_acquire_fields.remote = AsyncMock(return_value=["prompt_ids", "reservation_id"])
-    router.require_release_fields.remote = AsyncMock(return_value=["reservation_id"])
     router.acquire_server.remote = AsyncMock(return_value=("peer1", peer))
     router.release_server.remote = AsyncMock()
     stub = _DispatchStub(decode_peers=["peer0", "peer1"], router=router)
