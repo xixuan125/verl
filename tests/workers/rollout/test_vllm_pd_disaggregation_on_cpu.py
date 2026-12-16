@@ -445,10 +445,10 @@ class _DispatchStub:
 
         return vLLMHttpServer._select_decode_peer(self)
 
-    def _route_decode_peer(self, request_id, prompt_ids):
+    def _select_decode_peer_dispatch(self, request_id, prompt_ids):
         from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
 
-        return vLLMHttpServer._route_decode_peer(self, request_id, prompt_ids)
+        return vLLMHttpServer._select_decode_peer_dispatch(self, request_id, prompt_ids)
 
     async def _release_pd_decode_peer(self, server_id, reservation_id):
         from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
@@ -513,7 +513,7 @@ def test_routed_decode_proxy_books_and_releases_reservation():
     router.acquire_server.remote = AsyncMock(return_value=("peer1", peer))
     router.release_server.remote = AsyncMock()
     stub = _DispatchStub(decode_peers=["peer0", "peer1"], router=router)
-    proxy = server_cls._route_decode_peer(stub, "session-1", [1, 2, 3])
+    proxy = server_cls._select_decode_peer_dispatch(stub, "session-1", [1, 2, 3])
 
     assert asyncio.run(proxy.generate.remote([1, 2, 3], {}, "turn_D")) == "generated"
     peer.generate.remote.assert_awaited_once_with([1, 2, 3], {}, "turn_D")

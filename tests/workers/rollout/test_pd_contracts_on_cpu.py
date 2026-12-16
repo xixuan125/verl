@@ -533,7 +533,7 @@ def test_pd_dispatch_preserves_handoff_and_errors(connector, outcome):
     helper = _load_functions(SERVER, ["_build_mooncake_decode_kv_params"])
     methods = _load_functions(
         SERVER,
-        ["_pd_dispatch", "_route_decode_peer", "_build_pd_decode_kv_params"],
+        ["_pd_dispatch", "_select_decode_peer_dispatch", "_build_pd_decode_kv_params"],
         "vLLMHttpServer",
         _build_mooncake_decode_kv_params=helper._build_mooncake_decode_kv_params,
     )
@@ -555,7 +555,7 @@ def test_pd_dispatch_preserves_handoff_and_errors(connector, outcome):
         generate=generate,
     )
     stub._build_pd_decode_kv_params = types.MethodType(methods._build_pd_decode_kv_params, stub)
-    stub._route_decode_peer = types.MethodType(methods._route_decode_peer, stub)
+    stub._select_decode_peer_dispatch = types.MethodType(methods._select_decode_peer_dispatch, stub)
     sampling = {"max_tokens": 20, "ignore_eos": False}
 
     async def run():
@@ -840,7 +840,7 @@ def test_npu_router_setup_and_fallback(failure):
 def _load_routed_dispatch():
     methods = _load_functions(
         SERVER,
-        ["_route_decode_peer", "_release_pd_decode_peer"],
+        ["_select_decode_peer_dispatch", "_release_pd_decode_peer"],
         "vLLMHttpServer",
         SimpleNamespace=types.SimpleNamespace,
     )
@@ -866,7 +866,7 @@ def test_routed_decode_proxy_acquires_decodes_and_releases(error):
         _select_decode_peer=Mock(side_effect=AssertionError("unexpected fallback")),
     )
     stub._release_pd_decode_peer = types.MethodType(methods._release_pd_decode_peer, stub)
-    proxy = methods._route_decode_peer(stub, "session", [1, 2, 3])
+    proxy = methods._select_decode_peer_dispatch(stub, "session", [1, 2, 3])
     call = lambda: asyncio.run(proxy.generate.remote([1, 2, 3], {"max_tokens": 20}, "turn_D", priority=7))
     if error:
         with pytest.raises(RuntimeError, match="decode failed"):
@@ -899,7 +899,7 @@ def test_router_acquire_failure_falls_back_and_unknown_server_is_rejected():
         _select_decode_peer=Mock(return_value=fallback),
     )
     stub._release_pd_decode_peer = types.MethodType(methods._release_pd_decode_peer, stub)
-    proxy = methods._route_decode_peer(stub, "session", [1])
+    proxy = methods._select_decode_peer_dispatch(stub, "session", [1])
     assert asyncio.run(proxy.generate.remote("decode")) == "fallback"
     fallback.generate.remote.assert_awaited_once_with("decode")
     release.assert_not_awaited()
@@ -908,7 +908,7 @@ def test_router_acquire_failure_falls_back_and_unknown_server_is_rejected():
     acquire.side_effect = None
     acquire.return_value = ("other", object())
     with pytest.raises(RuntimeError, match="unknown server"):
-        asyncio.run(methods._route_decode_peer(stub, "session", [1]).generate.remote("decode"))
+        asyncio.run(methods._select_decode_peer_dispatch(stub, "session", [1]).generate.remote("decode"))
 
 
 def test_router_cache_clear_failure_falls_back_but_keeps_release():
@@ -935,7 +935,7 @@ def test_router_cache_clear_failure_falls_back_but_keeps_release():
 
     async def run():
         await clear_method(stub)
-        selected = methods._route_decode_peer(stub, "session", [1])
+        selected = methods._select_decode_peer_dispatch(stub, "session", [1])
         await methods._release_pd_decode_peer(stub, "d0", "old-reservation")
         return selected
 

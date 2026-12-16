@@ -31,7 +31,7 @@ UTILS = "verl/workers/rollout/vllm/utils/vllm_utils.py"
 
 @pytest.mark.parametrize("reason", ["aborted", "abort"])
 def test_aborted_prefill_still_skips_decode(reason):
-    methods = _load_functions(SERVER, ["_pd_dispatch", "_route_decode_peer"], "vLLMHttpServer")
+    methods = _load_functions(SERVER, ["_pd_dispatch", "_select_decode_peer_dispatch"], "vLLMHttpServer")
     decode = AsyncMock()
     peer = SimpleNamespace(generate=SimpleNamespace(remote=decode))
     result = SimpleNamespace(stop_reason=reason, extra_fields={})
@@ -41,7 +41,7 @@ def test_aborted_prefill_still_skips_decode(reason):
         _build_pd_decode_kv_params=Mock(side_effect=AssertionError("no completed handoff")),
         generate=AsyncMock(return_value=result),
     )
-    stub._route_decode_peer = types.MethodType(methods._route_decode_peer, stub)
+    stub._select_decode_peer_dispatch = types.MethodType(methods._select_decode_peer_dispatch, stub)
     assert asyncio.run(methods._pd_dispatch(stub, [1], {}, "req")) is result
     decode.assert_not_awaited()
 

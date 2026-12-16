@@ -1001,7 +1001,7 @@ class vLLMHttpServer:
         self._pd_peer_idx += 1
         return peer
 
-    def _route_decode_peer(self, request_id: str, prompt_ids: list[int]) -> Any:
+    def _select_decode_peer_dispatch(self, request_id: str, prompt_ids: list[int]) -> Any:
         """Use the existing round-robin handle directly, or lazily book a routed decode RPC."""
         if not getattr(self, "_pd_router_enabled", False):
             return self._select_decode_peer()
@@ -1091,7 +1091,7 @@ class vLLMHttpServer:
         session_id: Optional[str] = None,
     ) -> TokenOutput:
         """Select a round-robin decode peer, run prefill, then dispatch decode."""
-        decode_peer = self._route_decode_peer(session_id or request_id, prompt_ids)
+        decode_peer = self._select_decode_peer_dispatch(session_id or request_id, prompt_ids)
         connector = (self._disaggregation_kv_transfer_config or {}).get("kv_connector", "")
 
         # Prefill only materializes KV; discard its single generated token.
