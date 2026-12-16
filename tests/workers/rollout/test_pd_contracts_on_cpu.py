@@ -838,7 +838,6 @@ def test_npu_router_setup_and_fallback(failure):
 
 
 def _load_routed_dispatch():
-    proxy = _load_functions(SERVER, ["_RoutedDecodePeer"])._RoutedDecodePeer
     methods = _load_functions(
         SERVER,
         [
@@ -848,14 +847,14 @@ def _load_routed_dispatch():
             "_release_pd_decode_peer",
         ],
         "vLLMHttpServer",
-        _RoutedDecodePeer=proxy,
+        SimpleNamespace=types.SimpleNamespace,
     )
-    return proxy, methods
+    return methods
 
 
 @pytest.mark.parametrize("error", [False, True])
 def test_routed_decode_proxy_acquires_decodes_and_releases(error):
-    _, methods = _load_routed_dispatch()
+    methods = _load_routed_dispatch()
     decode = AsyncMock(return_value="generated", side_effect=RuntimeError("decode failed") if error else None)
     peer = types.SimpleNamespace(generate=types.SimpleNamespace(remote=decode))
     acquire = AsyncMock(return_value=("d0", peer))
@@ -890,7 +889,7 @@ def test_routed_decode_proxy_acquires_decodes_and_releases(error):
 
 
 def test_router_acquire_failure_falls_back_and_unknown_server_is_rejected():
-    _, methods = _load_routed_dispatch()
+    methods = _load_routed_dispatch()
     fallback = object()
     acquire = AsyncMock(side_effect=RuntimeError("router down"))
     release = AsyncMock()
@@ -919,7 +918,7 @@ def test_router_acquire_failure_falls_back_and_unknown_server_is_rejected():
 
 
 def test_cancelled_acquire_waits_for_result_and_releases_once():
-    _, methods = _load_routed_dispatch()
+    methods = _load_routed_dispatch()
 
     async def run():
         recorded, reply, releasing, release_reply = [asyncio.Event() for _ in range(4)]
@@ -975,7 +974,7 @@ def test_cancelled_acquire_waits_for_result_and_releases_once():
 
 
 def test_router_cache_clear_failure_falls_back_but_keeps_release():
-    _, methods = _load_routed_dispatch()
+    methods = _load_routed_dispatch()
     clear_method = _load_functions(SERVER, ["_clear_pd_router_cache"], "vLLMHttpServer")._clear_pd_router_cache
     acquire = AsyncMock(side_effect=AssertionError("new request must use round-robin"))
     release = AsyncMock()

@@ -22,6 +22,7 @@ import uuid
 import zlib
 from collections.abc import Mapping
 from pprint import pprint
+from types import SimpleNamespace
 from typing import Any, Callable, Optional
 
 import ray
@@ -146,27 +147,6 @@ def _build_mooncake_decode_kv_params(
         params["do_remote_prefill"] = False
         params["do_remote_decode"] = False
     return params
-
-
-class _RoutedDecodePeer:
-    """ActorHandle-shaped proxy that books a routed decode reservation for one RPC."""
-
-    def __init__(self, server: Any, request_id: str, prompt_ids: list[int]):
-        self._server = server
-        self._request_id = request_id
-        self._prompt_ids = prompt_ids
-        # _pd_dispatch calls decode_peer.generate.remote(...); forward that interface.
-        self.generate = self
-
-    async def remote(self, *args: Any, **kwargs: Any) -> Any:
-        reservation_id = uuid.uuid4().hex
-        decode_peer, server_id = await self._server._select_decode_peer_for_dispatch(
-            self._request_id, self._prompt_ids, reservation_id
-        )
-        try:
-            return await decode_peer.generate.remote(*args, **kwargs)
-        finally:
-            await self._server._release_pd_decode_peer(server_id, reservation_id)
 
 
 class vLLMHttpServer:
@@ -1021,11 +1001,23 @@ class vLLMHttpServer:
         self._pd_peer_idx += 1
         return peer
 
-    def _route_decode_peer(self, request_id: str, prompt_ids: list[int]) -> ActorHandle | _RoutedDecodePeer:
+    def _route_decode_peer(self, request_id: str, prompt_ids: list[int]) -> Any:
         """Use the existing round-robin handle directly, or lazily book a routed decode RPC."""
         if not getattr(self, "_pd_router_enabled", False):
             return self._select_decode_peer()
-        return _RoutedDecodePeer(self, request_id, prompt_ids)
+
+        async def remote(*args: Any, **kwargs: Any) -> Any:
+            reservation_id = uuid.uuid4().hex
+            decode_peer, server_id = await self._select_decode_peer_for_dispatch(
+                request_id, prompt_ids, reservation_id
+            )
+            try:
+                return await decode_peer.generate.remote(*args, **kwargs)
+            finally:
+                await self._release_pd_decode_peer(server_id, reservation_id)
+
+        # _pd_dispatch calls decode_peer.generate.remote(...); match that interface lazily.
+        return SimpleNamespace(generate=SimpleNamespace(remote=remote))
 
     async def _acquire_decode_peer(
         self, request_id: str, prompt_ids: list[int], reservation_id: str
