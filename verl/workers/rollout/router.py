@@ -12,9 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
+import functools
 import logging
 import os
 import random
+import uuid
+from collections.abc import Awaitable, Callable, Sequence
+from contextvars import ContextVar
+from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any, Protocol
 
 import ray
@@ -463,3 +470,202 @@ def create_embedded_load_balancer(
             "is instantiated in that actor instead of being launched as an actor of its own."
         )
     return cls(*args, **kwargs)
+
+
+class PDDecodeRouterClient:
+    """Reservation-aware client for the optional PD decode router actor."""
+
+    @dataclass
+    class _Reservation:
+        client: Any
+        router: Any
+        routing_key: str
+        reservation_id: str
+        release_fields: dict[str, str]
+        acquire_task: Any = None
+        server_id: str | None = None
+        peer: Any = None
+        decode_task: Any = None
+        cleanup_scheduled: bool = False
+
+        def as_decode_peer(self) -> Any:
+            async def remote(*args: Any, **kwargs: Any) -> Any:
+                self.decode_task = asyncio.ensure_future(self.peer.generate.remote(*args, **kwargs))
+                return await asyncio.shield(self.decode_task)
+
+            return SimpleNamespace(generate=SimpleNamespace(remote=remote))
+
+    _active_reservation: ContextVar[Any] = ContextVar("pd_decode_router_reservation")
+
+    def __init__(
+        self,
+        router: Any,
+        acquire_fields: Sequence[str],
+        release_fields: Sequence[str],
+        peer_ids: set[str],
+        fallback: Callable[[], Any],
+    ) -> None:
+        self._router = router
+        self._acquire_fields = tuple(acquire_fields)
+        self._release_fields = tuple(release_fields)
+        self._peer_ids = set(peer_ids)
+        self._fallback = fallback
+        self._cleanup_tasks: set[asyncio.Task[Any]] = set()
+
+    @property
+    def active(self) -> bool:
+        return self._router is not None
+
+    @staticmethod
+    def dispatch_scope(method):
+        """Ensure the reservation owned by this dispatch is released and preserve cancellation."""
+
+        @functools.wraps(method)
+        async def wrapped(server, *args, **kwargs):
+            client = getattr(server, "_pd_router_client", None)
+            if client is None or not client.active:
+                return await method(server, *args, **kwargs)
+
+            reservation_var = PDDecodeRouterClient._active_reservation
+            token = reservation_var.set(None)
+            cancelled = None
+            try:
+                return await method(server, *args, **kwargs)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+            finally:
+                reservation = reservation_var.get()
+                reservation_var.reset(token)
+                if reservation is not None:
+                    cleanup = asyncio.create_task(reservation.client.release(reservation))
+                    while not cleanup.done():
+                        try:
+                            await asyncio.shield(cleanup)
+                        except asyncio.CancelledError as exc:
+                            cancelled = cancelled or exc
+                        except Exception:
+                            logger.warning("PD decode router dispatch cleanup failed", exc_info=True)
+                            break
+            if cancelled is not None:
+                raise cancelled
+
+        return wrapped
+
+    @classmethod
+    async def create(
+        cls,
+        servers: dict[str, Any],
+        router_config_path: str,
+        *,
+        fallback: Callable[[], Any],
+        full_determinism: bool = False,
+    ) -> "PDDecodeRouterClient":
+        """Create and validate the optional router actor using Verl's existing router factory."""
+        router = get_router_handle(
+            servers,
+            router_config_path=router_config_path,
+            full_determinism=full_determinism,
+        )
+        acquire_fields, release_fields = await asyncio.gather(
+            router.require_acquire_fields.remote(),
+            router.require_release_fields.remote(),
+        )
+        return cls(
+            router,
+            acquire_fields=acquire_fields,
+            release_fields=release_fields,
+            peer_ids=set(servers),
+            fallback=fallback,
+        )
+
+    async def acquire(self, routing_key: str, prompt_ids: list[int]) -> Any:
+        """Reserve a routed decode peer before prefill, or return native round-robin fallback."""
+        router = self._router
+        if router is None:
+            return self._fallback()
+
+        reservation_id = uuid.uuid4().hex
+        reservation = self._Reservation(
+            client=self,
+            router=router,
+            routing_key=routing_key,
+            reservation_id=reservation_id,
+            release_fields={"reservation_id": reservation_id},
+        )
+        acquire_fields = {
+            "prompt_ids": list(prompt_ids),
+            "reservation_id": reservation_id,
+        }
+        try:
+            reservation.acquire_task = asyncio.ensure_future(
+                router.acquire_server.remote(
+                    request_id=routing_key,
+                    **{name: value for name, value in acquire_fields.items() if name in self._acquire_fields},
+                )
+            )
+            self._active_reservation.set(reservation)
+            server_id, peer = await asyncio.shield(reservation.acquire_task)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._router = None
+            logger.warning("PD decode router acquire failed (%s); switching this P to native round-robin.", exc)
+            return self._fallback()
+
+        reservation.server_id = server_id
+        if server_id not in self._peer_ids:
+            self._router = None
+            logger.warning(
+                "Decode router returned unknown server %r; switching this P to native round-robin.",
+                server_id,
+            )
+            return self._fallback()
+
+        reservation.peer = peer
+        return reservation.as_decode_peer()
+
+    async def release(self, reservation: _Reservation) -> None:
+        """Release the exact reservation; keep it until an already-running remote decode settles."""
+        server_id = reservation.server_id
+        if server_id is None:
+            acquire = reservation.acquire_task
+            if acquire is None:
+                return
+            try:
+                server_id, _ = await acquire
+            except (Exception, asyncio.CancelledError):
+                return
+            reservation.server_id = server_id
+
+        decode_task = reservation.decode_task
+        if decode_task is not None and not decode_task.done():
+            if not reservation.cleanup_scheduled:
+                reservation.cleanup_scheduled = True
+                cleanup = asyncio.create_task(self.release(reservation))
+                self._cleanup_tasks.add(cleanup)
+                cleanup.add_done_callback(self._cleanup_tasks.discard)
+                return
+            try:
+                await decode_task
+            except (Exception, asyncio.CancelledError):
+                pass
+
+        try:
+            await reservation.router.release_server.remote(server_id=server_id, **reservation.release_fields)
+        except Exception as exc:
+            self._router = None
+            logger.warning("PD decode router release failed (%s); switching this P to round-robin.", exc)
+
+    async def clear_cache(self) -> None:
+        """Reset selector affinity, disabling the optional router if its RPC fails."""
+        router = self._router
+        if router is None:
+            return
+        try:
+            await router.clear_sticky_cache.remote()
+        except Exception as exc:
+            self._router = None
+            logger.warning(
+                "PD decode router cache clear failed (%s); switching new requests to native round-robin.",
+                exc,
+            )
