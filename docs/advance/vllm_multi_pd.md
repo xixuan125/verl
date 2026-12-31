@@ -30,7 +30,7 @@ Supply the model, training configuration and resource pool as usual. The footpri
 
 ### Decode peer selection
 
-Decode routing is an opt-in NPU feature. With the switch off, no router config path configured, or a non-NPU device, verl keeps its native per-P round-robin cursor without constructing a router, maintaining reservations, or discovering decode HTTP addresses. Point the optional config path at one of Uni-Agent's PD decode policy YAML files:
+Decode routing is an opt-in NPU feature. With the switch off, no router config path configured, or a non-NPU device, verl keeps its native per-P round-robin cursor without constructing a router, maintaining reservations, or discovering decode HTTP addresses. Setting `selector_class: round_robin` in the PD YAML also uses native selection without address discovery or a router actor. Point the optional config path at one of Uni-Agent's PD decode policy YAML files:
 
 ```yaml
 rollout:

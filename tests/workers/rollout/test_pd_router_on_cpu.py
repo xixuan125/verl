@@ -16,19 +16,18 @@
 import asyncio
 import types
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, patch
 
 from verl.workers.rollout.router import PDDecodeRouterClient
 
 
 class TestPDDecodeRouterClient(unittest.TestCase):
-    def _make_client(self, router, fallback=None):
+    def _make_client(self, router):
         return PDDecodeRouterClient(
             router,
             acquire_fields=("prompt_ids", "reservation_id"),
             release_fields=("reservation_id",),
             peer_ids={"d1"},
-            fallback=fallback or Mock(side_effect=AssertionError("unexpected fallback")),
         )
 
     def test_disabled_scope_directly_runs_original_method(self):
@@ -81,9 +80,8 @@ class TestPDDecodeRouterClient(unittest.TestCase):
 
         asyncio.run(scenario())
 
-    def test_acquire_failure_and_unknown_server_fall_back_to_native_round_robin(self):
+    def test_acquire_failure_and_unknown_server_return_none(self):
         async def run_case(failure):
-            native_peer = object()
             decode_peer = types.SimpleNamespace(generate=types.SimpleNamespace(remote=AsyncMock()))
             if failure == "acquire_error":
                 acquire = AsyncMock(side_effect=RuntimeError("router down"))
@@ -93,8 +91,7 @@ class TestPDDecodeRouterClient(unittest.TestCase):
                 acquire_server=types.SimpleNamespace(remote=acquire),
                 release_server=types.SimpleNamespace(remote=AsyncMock()),
             )
-            fallback = Mock(return_value=native_peer)
-            client = self._make_client(router, fallback=fallback)
+            client = self._make_client(router)
 
             class Server:
                 _pd_router_client = client
@@ -103,8 +100,7 @@ class TestPDDecodeRouterClient(unittest.TestCase):
                 async def dispatch(self):
                     return await client.acquire("session", [1])
 
-            self.assertIs(await Server().dispatch(), native_peer)
-            fallback.assert_called_once_with()
+            self.assertIsNone(await Server().dispatch())
             self.assertFalse(client.active)
 
         for failure in ("acquire_error", "unknown_server"):
@@ -181,8 +177,7 @@ class TestPDDecodeRouterClient(unittest.TestCase):
                 release_server=types.SimpleNamespace(remote=AsyncMock(side_effect=RuntimeError("release failed"))),
                 clear_sticky_cache=types.SimpleNamespace(remote=AsyncMock(side_effect=RuntimeError("clear failed"))),
             )
-            fallback = Mock(return_value="native")
-            client = self._make_client(router, fallback=fallback)
+            client = self._make_client(router)
 
             class Server:
                 _pd_router_client = client
@@ -194,7 +189,7 @@ class TestPDDecodeRouterClient(unittest.TestCase):
 
             self.assertEqual(await Server().dispatch(), "decoded")
             self.assertFalse(client.active)
-            self.assertEqual(await client.acquire("session", [1]), "native")
+            self.assertIsNone(await client.acquire("session", [1]))
 
             client._router = router
             await client.clear_cache()
@@ -213,18 +208,16 @@ class TestCreatePDDecodeRouterClient(unittest.TestCase):
                 ),
                 require_release_fields=types.SimpleNamespace(remote=AsyncMock(return_value=["reservation_id"])),
             )
-            fallback = Mock(return_value=peer)
             servers = {"http://d1:8001": peer}
             with patch("verl.workers.rollout.router.get_router_handle", return_value=actor) as factory:
                 client = await PDDecodeRouterClient.create(
                     servers,
-                    "/opt/uni-agent/session_sticky.yaml",
-                    fallback=fallback,
+                    {"router_class": "test.Router"},
                     full_determinism=True,
                 )
             factory.assert_called_once_with(
                 servers,
-                router_config_path="/opt/uni-agent/session_sticky.yaml",
+                router_config={"router_class": "test.Router"},
                 full_determinism=True,
             )
             self.assertTrue(client.active)

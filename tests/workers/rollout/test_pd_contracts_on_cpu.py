@@ -533,7 +533,7 @@ def test_pd_dispatch_preserves_handoff_and_errors(connector, outcome):
     helper = _load_functions(SERVER, ["_build_mooncake_decode_kv_params"])
     methods = _load_functions(
         SERVER,
-        ["_pd_dispatch", "_build_pd_decode_kv_params"],
+        ["_select_decode_peer_dispatch", "_pd_dispatch", "_build_pd_decode_kv_params"],
         "vLLMHttpServer",
         _build_mooncake_decode_kv_params=helper._build_mooncake_decode_kv_params,
     )
@@ -556,6 +556,7 @@ def test_pd_dispatch_preserves_handoff_and_errors(connector, outcome):
         _pd_prefill_side_channel_port=30000,
         generate=generate,
     )
+    stub._select_decode_peer_dispatch = types.MethodType(methods._select_decode_peer_dispatch, stub)
     stub._build_pd_decode_kv_params = types.MethodType(methods._build_pd_decode_kv_params, stub)
     sampling = {"max_tokens": 20, "ignore_eos": False}
 
@@ -586,7 +587,7 @@ def test_pd_dispatch_preserves_handoff_and_errors(connector, outcome):
 def test_pd_dispatch_keeps_native_round_robin_without_active_client(client):
     methods = _load_functions(
         SERVER,
-        ["_pd_dispatch", "_select_decode_peer"],
+        ["_select_decode_peer_dispatch", "_pd_dispatch", "_select_decode_peer"],
         "vLLMHttpServer",
     )
     peers = [object(), object()]
@@ -598,6 +599,7 @@ def test_pd_dispatch_keeps_native_round_robin_without_active_client(client):
         _disaggregation_kv_transfer_config={},
         generate=prefill,
     )
+    stub._select_decode_peer_dispatch = types.MethodType(methods._select_decode_peer_dispatch, stub)
     stub._select_decode_peer = types.MethodType(methods._select_decode_peer, stub)
     for request_id in ("req-0", "req-1"):
         asyncio.run(methods._pd_dispatch(stub, [1, 2], {}, request_id, session_id="session"))
@@ -605,26 +607,30 @@ def test_pd_dispatch_keeps_native_round_robin_without_active_client(client):
     assert prefill.await_count == 2
 
 
-def test_pd_dispatch_uses_router_only_with_active_client():
+@pytest.mark.parametrize("proxy", [object(), None])
+def test_pd_dispatch_uses_router_only_with_active_client(proxy):
     methods = _load_functions(
         SERVER,
-        ["_pd_dispatch"],
+        ["_select_decode_peer_dispatch", "_pd_dispatch"],
         "vLLMHttpServer",
     )
-    proxy = object()
     client = types.SimpleNamespace(
         active=True,
         acquire=AsyncMock(return_value=proxy),
     )
     stub = types.SimpleNamespace(
         _pd_router_client=client,
-        _select_decode_peer=Mock(side_effect=AssertionError("native round-robin must not run")),
+        _select_decode_peer=Mock(),
         _disaggregation_kv_transfer_config={},
         generate=AsyncMock(return_value=types.SimpleNamespace(stop_reason="aborted", extra_fields={})),
     )
+    stub._select_decode_peer_dispatch = types.MethodType(methods._select_decode_peer_dispatch, stub)
     asyncio.run(methods._pd_dispatch(stub, [1, 2], {}, "req", session_id="session"))
     client.acquire.assert_awaited_once_with("session", [1, 2])
-    stub._select_decode_peer.assert_not_called()
+    if proxy is None:
+        stub._select_decode_peer.assert_called_once_with()
+    else:
+        stub._select_decode_peer.assert_not_called()
 
 
 @pytest.mark.parametrize("mode", ["HYBRID", "COLOCATED"])
@@ -707,8 +713,8 @@ def test_cache_lifecycle_clears_active_router(mode):
 def test_peer_setup_builds_router_client_only_when_enabled_on_npu():
     created = []
 
-    async def make_client(servers, router_config_path, *, fallback, full_determinism=False):
-        created.append((servers, router_config_path, fallback, full_determinism))
+    async def make_client(servers, router_config, *, full_determinism=False):
+        created.append((servers, router_config, full_determinism))
         return "client-instance"
 
     setup = _load_functions(
@@ -716,6 +722,7 @@ def test_peer_setup_builds_router_client_only_when_enabled_on_npu():
         ["set_pd_peer"],
         "vLLMHttpServer",
         PDDecodeRouterClient=types.SimpleNamespace(create=make_client),
+        load_router_config=lambda path: {"router_class": "test.Router"},
         get_device_name=lambda: "npu",
         is_valid_ipv6_address=lambda host: ip_address(host).version == 6,
     ).set_pd_peer
@@ -725,11 +732,9 @@ def test_peer_setup_builds_router_client_only_when_enabled_on_npu():
             get_server_address=types.SimpleNamespace(remote=AsyncMock(return_value=("10.0.0.2", 8002)))
         ),
     ]
-    fallback = Mock(return_value=object())
     config_path = "/opt/uni-agent/session_sticky.yaml"
     stub = types.SimpleNamespace(
         _disaggregation_role="prefill",
-        _select_decode_peer=fallback,
         config=types.SimpleNamespace(
             full_determinism=False,
             custom={
@@ -740,17 +745,17 @@ def test_peer_setup_builds_router_client_only_when_enabled_on_npu():
     )
     asyncio.run(setup(stub, peers, 30000, "P0"))
     assert stub._pd_router_client == "client-instance"
-    servers, passed_config_path, passed_fallback, full_determinism = created[0]
+    servers, passed_config, full_determinism = created[0]
     assert list(servers) == ["http://[::1]:8001", "http://10.0.0.2:8002"]
     assert list(servers.values()) == peers
-    assert passed_config_path == config_path
-    assert passed_fallback == fallback
+    assert passed_config == {"router_class": "test.Router"}
     assert full_determinism is False
 
 
 @pytest.mark.parametrize(
     "custom,device",
     [
+        ({"pd_decode_router_enabled": True, "pd_decode_router_config_path": "/rr.yaml"}, "npu"),
         ({"pd_decode_router_config_path": "/router.yaml"}, "npu"),
         (
             {
@@ -778,6 +783,7 @@ def test_peer_setup_keeps_native_round_robin_unless_enabled_on_npu_with_custom_p
         ["set_pd_peer"],
         "vLLMHttpServer",
         PDDecodeRouterClient=types.SimpleNamespace(create=factory),
+        load_router_config=lambda path: {"selector_class": "round_robin"},
         get_device_name=device_check,
     ).set_pd_peer
     discover = AsyncMock(side_effect=AssertionError("native round-robin must not discover decode addresses"))
@@ -804,6 +810,7 @@ def test_invalid_router_config_or_actor_startup_falls_back_to_native_round_robin
         ["set_pd_peer"],
         "vLLMHttpServer",
         PDDecodeRouterClient=types.SimpleNamespace(create=factory),
+        load_router_config=lambda path: {"router_class": "test.Router"},
         get_device_name=lambda: "npu",
         is_valid_ipv6_address=lambda host: False,
     ).set_pd_peer

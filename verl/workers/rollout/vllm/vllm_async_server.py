@@ -61,7 +61,7 @@ from verl.utils.profiler import (
 )
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
-from verl.workers.rollout.router import PDDecodeRouterClient
+from verl.workers.rollout.router import PDDecodeRouterClient, load_router_config
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
@@ -392,6 +392,9 @@ class vLLMHttpServer:
             return
 
         try:
+            router_config = load_router_config(router_config_path)
+            if router_config.get("selector_class") == "round_robin":
+                return
             decode_addresses = await asyncio.gather(
                 *[decode_peer.get_server_address.remote() for decode_peer in decode_peers]
             )
@@ -401,8 +404,7 @@ class vLLMHttpServer:
             ]
             client = await PDDecodeRouterClient.create(
                 dict(zip(decode_peer_ids, decode_peers, strict=True)),
-                router_config_path=router_config_path,
-                fallback=self._select_decode_peer,
+                router_config=router_config,
                 full_determinism=getattr(self.config, "full_determinism", False),
             )
         except Exception as exc:
@@ -994,6 +996,14 @@ class vLLMHttpServer:
         self._pd_peer_idx += 1
         return peer
 
+    async def _select_decode_peer_dispatch(self, routing_key: str, prompt_ids: list[int]) -> ActorHandle:
+        client = self._pd_router_client
+        if client is not None and client.active:
+            peer = await client.acquire(routing_key, prompt_ids)
+            if peer is not None:
+                return peer
+        return self._select_decode_peer()
+
     def _build_pd_decode_kv_params(
         self,
         prefill_out: TokenOutput,
@@ -1043,10 +1053,7 @@ class vLLMHttpServer:
         session_id: Optional[str] = None,
     ) -> TokenOutput:
         """Select a round-robin decode peer, run prefill, then dispatch decode."""
-        if self._pd_router_client is None or not self._pd_router_client.active:
-            decode_peer = self._select_decode_peer()
-        else:
-            decode_peer = await self._pd_router_client.acquire(session_id or request_id, prompt_ids)
+        decode_peer = await self._select_decode_peer_dispatch(session_id or request_id, prompt_ids)
         connector = (self._disaggregation_kv_transfer_config or {}).get("kv_connector", "")
 
         # Prefill only materializes KV; discard its single generated token.

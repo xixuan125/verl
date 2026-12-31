@@ -18,7 +18,7 @@ import logging
 import os
 import random
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -406,6 +406,7 @@ def get_router_handle(
     router_config_path: str | None = None,
     full_determinism: bool = False,
     load_balancer_cls: type | None = None,
+    router_config: dict | None = None,
 ) -> Any:
     """Create a standalone load-balancer actor from router configuration.
 
@@ -422,10 +423,12 @@ def get_router_handle(
         load_balancer_cls: Optional subclass of the default strategy's load
             balancer. Takes precedence over the config-selected strategy; not
             applicable to the YAML plugin.
+        router_config: Preloaded YAML config taking precedence over the path.
     """
     cls, (args, kwargs) = _resolve_load_balancer_spec(
         servers=servers,
         router_config_path=router_config_path,
+        router_config=router_config,
         full_determinism=full_determinism,
         load_balancer_cls=load_balancer_cls,
     )
@@ -503,13 +506,11 @@ class PDDecodeRouterClient:
         acquire_fields: Sequence[str],
         release_fields: Sequence[str],
         peer_ids: set[str],
-        fallback: Callable[[], Any],
     ) -> None:
         self._router = router
         self._acquire_fields = tuple(acquire_fields)
         self._release_fields = tuple(release_fields)
         self._peer_ids = set(peer_ids)
-        self._fallback = fallback
         self._cleanup_tasks: set[asyncio.Task[Any]] = set()
 
     @property
@@ -555,15 +556,14 @@ class PDDecodeRouterClient:
     async def create(
         cls,
         servers: dict[str, Any],
-        router_config_path: str,
+        router_config: dict,
         *,
-        fallback: Callable[[], Any],
         full_determinism: bool = False,
     ) -> "PDDecodeRouterClient":
         """Create and validate the optional router actor using Verl's existing router factory."""
         router = get_router_handle(
             servers,
-            router_config_path=router_config_path,
+            router_config=router_config,
             full_determinism=full_determinism,
         )
         acquire_fields, release_fields = await asyncio.gather(
@@ -575,14 +575,13 @@ class PDDecodeRouterClient:
             acquire_fields=acquire_fields,
             release_fields=release_fields,
             peer_ids=set(servers),
-            fallback=fallback,
         )
 
     async def acquire(self, routing_key: str, prompt_ids: list[int]) -> Any:
-        """Reserve a routed decode peer before prefill, or return native round-robin fallback."""
+        """Reserve a routed decode peer before prefill, or return None for native selection."""
         router = self._router
         if router is None:
-            return self._fallback()
+            return None
 
         reservation_id = uuid.uuid4().hex
         reservation = self._Reservation(
@@ -610,7 +609,7 @@ class PDDecodeRouterClient:
         except Exception as exc:
             self._router = None
             logger.warning("PD decode router acquire failed (%s); switching this P to native round-robin.", exc)
-            return self._fallback()
+            return None
 
         reservation.server_id = server_id
         if server_id not in self._peer_ids:
@@ -619,7 +618,7 @@ class PDDecodeRouterClient:
                 "Decode router returned unknown server %r; switching this P to native round-robin.",
                 server_id,
             )
-            return self._fallback()
+            return None
 
         reservation.peer = peer
         return reservation.as_decode_peer()

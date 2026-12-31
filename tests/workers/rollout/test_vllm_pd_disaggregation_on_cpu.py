@@ -436,6 +436,11 @@ class _DispatchStub:
         self._pd_prefill_side_channel_host = "127.0.0.1"
         self._pd_prefill_side_channel_port = 5559
 
+    async def _select_decode_peer_dispatch(self, routing_key, prompt_ids):
+        from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
+
+        return await vLLMHttpServer._select_decode_peer_dispatch(self, routing_key, prompt_ids)
+
     def _select_decode_peer(self):
         from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
 
