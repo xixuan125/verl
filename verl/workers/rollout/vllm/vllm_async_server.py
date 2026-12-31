@@ -45,7 +45,6 @@ from vllm.v1.metrics.loggers import PrometheusStatLogger
 
 from verl.plugin.platform import get_platform
 from verl.utils.distributed.device import (
-    get_device_name,
     get_resource_name,
     get_visible_devices_keyword,
     is_torch_npu_available,
@@ -61,7 +60,7 @@ from verl.utils.profiler import (
 )
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
-from verl.workers.rollout.router import PDDecodeRouterClient, load_router_config
+from verl.workers.rollout.router import PDDecodeRouterClient
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
@@ -379,49 +378,7 @@ class vLLMHttpServer:
         self._pd_decode_peers = list(decode_peers)
         self._pd_prefill_side_channel_port = prefill_side_channel_port
         self._pd_prefill_engine_id = prefill_engine_id
-        self._pd_router_client = None
-
-        custom = self.config.custom or {}
-        if not custom.get("pd_decode_router_enabled", False):
-            return
-        router_config_path = custom.get("pd_decode_router_config_path")
-        if not router_config_path:
-            return
-        if get_device_name() != "npu":
-            logger.warning("PD decode router is only supported on NPU; keeping native round-robin")
-            return
-
-        try:
-            router_config = load_router_config(router_config_path)
-            if router_config.get("selector_class") == "round_robin":
-                return
-            decode_addresses = await asyncio.gather(
-                *[decode_peer.get_server_address.remote() for decode_peer in decode_peers]
-            )
-            decode_peer_ids = [
-                f"http://[{host}]:{port}" if is_valid_ipv6_address(host) else f"http://{host}:{port}"
-                for host, port in decode_addresses
-            ]
-            client = await PDDecodeRouterClient.create(
-                dict(zip(decode_peer_ids, decode_peers, strict=True)),
-                router_config=router_config,
-                full_determinism=getattr(self.config, "full_determinism", False),
-            )
-        except Exception as exc:
-            logger.warning(
-                "PD decode router config %r failed to initialize; keeping native round-robin: %s",
-                router_config_path,
-                exc,
-            )
-            return
-
-        self._pd_router_client = client
-        logger.info(
-            "PD decode router actor enabled: config=%s (prefill=%s, decode_candidates=%d)",
-            router_config_path,
-            prefill_engine_id,
-            len(decode_peers),
-        )
+        self._pd_router_client = await PDDecodeRouterClient.create(decode_peers, self.config)
 
     async def launch_server(self, master_address: str = None, master_port: int = None, dp_rpc_port: int = None):
         if self.node_rank != 0:

@@ -28,6 +28,8 @@ import ray
 from cachetools import LRUCache
 from omegaconf import OmegaConf
 
+from verl.utils.distributed.device import get_device_name
+from verl.utils.distributed.net_utils import is_valid_ipv6_address
 from verl.utils.misc.import_utils import load_class_from_fqn, resolve_config_path
 
 logger = logging.getLogger(__file__)
@@ -553,29 +555,59 @@ class PDDecodeRouterClient:
         return wrapped
 
     @classmethod
-    async def create(
-        cls,
-        servers: dict[str, Any],
-        router_config: dict,
-        *,
-        full_determinism: bool = False,
-    ) -> "PDDecodeRouterClient":
-        """Create and validate the optional router actor using Verl's existing router factory."""
-        router = get_router_handle(
-            servers,
-            router_config=router_config,
-            full_determinism=full_determinism,
+    async def create(cls, decode_peers: Sequence[Any], config: Any) -> "PDDecodeRouterClient | None":
+        """Initialize optional NPU routing, leaving native selection in place when unavailable."""
+        custom = config.custom or {}
+        if not custom.get("pd_decode_router_enabled", False):
+            return None
+        router_config_path = custom.get("pd_decode_router_config_path")
+        if not router_config_path:
+            return None
+        if get_device_name() != "npu":
+            logger.warning("PD decode router is only supported on NPU; keeping native round-robin")
+            return None
+
+        try:
+            router_config = load_router_config(router_config_path)
+            if router_config.get("selector_class") == "round_robin":
+                return None
+            decode_addresses = await asyncio.gather(
+                *[decode_peer.get_server_address.remote() for decode_peer in decode_peers]
+            )
+            decode_peer_ids = [
+                f"http://[{host}]:{port}" if is_valid_ipv6_address(host) else f"http://{host}:{port}"
+                for host, port in decode_addresses
+            ]
+            servers = dict(zip(decode_peer_ids, decode_peers, strict=True))
+            router = get_router_handle(
+                servers,
+                router_config=router_config,
+                full_determinism=getattr(config, "full_determinism", False),
+            )
+            acquire_fields, release_fields = await asyncio.gather(
+                router.require_acquire_fields.remote(),
+                router.require_release_fields.remote(),
+            )
+            client = cls(
+                router,
+                acquire_fields=acquire_fields,
+                release_fields=release_fields,
+                peer_ids=set(servers),
+            )
+        except Exception as exc:
+            logger.warning(
+                "PD decode router config %r failed to initialize; keeping native round-robin: %s",
+                router_config_path,
+                exc,
+            )
+            return None
+
+        logger.info(
+            "PD decode router actor enabled: config=%s (decode_candidates=%d)",
+            router_config_path,
+            len(decode_peers),
         )
-        acquire_fields, release_fields = await asyncio.gather(
-            router.require_acquire_fields.remote(),
-            router.require_release_fields.remote(),
-        )
-        return cls(
-            router,
-            acquire_fields=acquire_fields,
-            release_fields=release_fields,
-            peer_ids=set(servers),
-        )
+        return client
 
     async def acquire(self, routing_key: str, prompt_ids: list[int]) -> Any:
         """Reserve a routed decode peer before prefill, or return None for native selection."""

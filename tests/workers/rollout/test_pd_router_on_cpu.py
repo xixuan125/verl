@@ -201,20 +201,27 @@ class TestPDDecodeRouterClient(unittest.TestCase):
 class TestCreatePDDecodeRouterClient(unittest.TestCase):
     def test_factory_reuses_existing_router_factory_and_protocol(self):
         async def scenario():
-            peer = object()
+            peers = [
+                types.SimpleNamespace(get_server_address=types.SimpleNamespace(remote=AsyncMock(return_value=address)))
+                for address in [("::1", 8001), ("10.0.0.2", 8002)]
+            ]
+            config = types.SimpleNamespace(
+                custom={"pd_decode_router_enabled": True, "pd_decode_router_config_path": "/router.yaml"},
+                full_determinism=True,
+            )
             actor = types.SimpleNamespace(
                 require_acquire_fields=types.SimpleNamespace(
                     remote=AsyncMock(return_value=["prompt_ids", "reservation_id"])
                 ),
                 require_release_fields=types.SimpleNamespace(remote=AsyncMock(return_value=["reservation_id"])),
             )
-            servers = {"http://d1:8001": peer}
-            with patch("verl.workers.rollout.router.get_router_handle", return_value=actor) as factory:
-                client = await PDDecodeRouterClient.create(
-                    servers,
-                    {"router_class": "test.Router"},
-                    full_determinism=True,
-                )
+            servers = {"http://[::1]:8001": peers[0], "http://10.0.0.2:8002": peers[1]}
+            with (
+                patch("verl.workers.rollout.router.get_device_name", return_value="npu"),
+                patch("verl.workers.rollout.router.load_router_config", return_value={"router_class": "test.Router"}),
+                patch("verl.workers.rollout.router.get_router_handle", return_value=actor) as factory,
+            ):
+                client = await PDDecodeRouterClient.create(peers, config)
             factory.assert_called_once_with(
                 servers,
                 router_config={"router_class": "test.Router"},
