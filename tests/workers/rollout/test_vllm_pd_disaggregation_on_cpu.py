@@ -426,6 +426,7 @@ class _DispatchStub:
     def __init__(self, decode_peers, role="prefill", connector="NixlConnector"):
         self._disaggregation_role = role
         self._pd_decode_peers = list(decode_peers)
+        self._pd_router_client = None
         self._pd_peer_idx = 0
         # Used by _pd_dispatch to branch between NIXL (read kv_transfer_params
         # back from prefill) and Mooncake (construct it locally from prefill
@@ -434,6 +435,11 @@ class _DispatchStub:
         self._pd_prefill_engine_id = "eid-prefill"
         self._pd_prefill_side_channel_host = "127.0.0.1"
         self._pd_prefill_side_channel_port = 5559
+
+    async def _select_decode_peer_dispatch(self, routing_key, prompt_ids):
+        from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
+
+        return await vLLMHttpServer._select_decode_peer_dispatch(self, routing_key, prompt_ids)
 
     def _select_decode_peer(self):
         from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer

@@ -533,7 +533,7 @@ def test_pd_dispatch_preserves_handoff_and_errors(connector, outcome):
     helper = _load_functions(SERVER, ["_build_mooncake_decode_kv_params"])
     methods = _load_functions(
         SERVER,
-        ["_pd_dispatch", "_build_pd_decode_kv_params"],
+        ["_select_decode_peer_dispatch", "_pd_dispatch", "_build_pd_decode_kv_params"],
         "vLLMHttpServer",
         _build_mooncake_decode_kv_params=helper._build_mooncake_decode_kv_params,
     )
@@ -547,13 +547,16 @@ def test_pd_dispatch_preserves_handoff_and_errors(connector, outcome):
         generate.side_effect = RuntimeError("prefill failed")
     elif outcome == "cancelled":
         generate.side_effect = asyncio.CancelledError()
+    native_select = Mock(return_value=peer)
     stub = types.SimpleNamespace(
-        _select_decode_peer=Mock(return_value=peer),
+        _pd_router_client=None,
+        _select_decode_peer=native_select,
         _disaggregation_kv_transfer_config={"kv_connector": connector},
         _pd_prefill_engine_id="P0",
         _pd_prefill_side_channel_port=30000,
         generate=generate,
     )
+    stub._select_decode_peer_dispatch = types.MethodType(methods._select_decode_peer_dispatch, stub)
     stub._build_pd_decode_kv_params = types.MethodType(methods._build_pd_decode_kv_params, stub)
     sampling = {"max_tokens": 20, "ignore_eos": False}
 
@@ -575,9 +578,219 @@ def test_pd_dispatch_preserves_handoff_and_errors(connector, outcome):
             asyncio.run(run())
         if outcome != "decode_error":
             decode.assert_not_awaited()
-    stub._select_decode_peer.assert_called_once()
+    native_select.assert_called_once_with()
     assert generate.await_args.args[1] == {"max_tokens": 1, "ignore_eos": True}
     assert sampling == {"max_tokens": 20, "ignore_eos": False}
+
+
+@pytest.mark.parametrize("client", [None, types.SimpleNamespace(active=False)])
+def test_pd_dispatch_keeps_native_round_robin_without_active_client(client):
+    methods = _load_functions(
+        SERVER,
+        ["_select_decode_peer_dispatch", "_pd_dispatch", "_select_decode_peer"],
+        "vLLMHttpServer",
+    )
+    peers = [object(), object()]
+    prefill = AsyncMock(return_value=types.SimpleNamespace(stop_reason="aborted", extra_fields={}))
+    stub = types.SimpleNamespace(
+        _pd_router_client=client,
+        _pd_decode_peers=peers,
+        _pd_peer_idx=0,
+        _disaggregation_kv_transfer_config={},
+        generate=prefill,
+    )
+    stub._select_decode_peer_dispatch = types.MethodType(methods._select_decode_peer_dispatch, stub)
+    stub._select_decode_peer = types.MethodType(methods._select_decode_peer, stub)
+    for request_id in ("req-0", "req-1"):
+        asyncio.run(methods._pd_dispatch(stub, [1, 2], {}, request_id, session_id="session"))
+    assert stub._pd_peer_idx == 2
+    assert prefill.await_count == 2
+
+
+@pytest.mark.parametrize("proxy", [object(), None])
+def test_pd_dispatch_uses_router_only_with_active_client(proxy):
+    methods = _load_functions(
+        SERVER,
+        ["_select_decode_peer_dispatch", "_pd_dispatch"],
+        "vLLMHttpServer",
+    )
+    client = types.SimpleNamespace(
+        active=True,
+        acquire=AsyncMock(return_value=proxy),
+    )
+    stub = types.SimpleNamespace(
+        _pd_router_client=client,
+        _select_decode_peer=Mock(),
+        _disaggregation_kv_transfer_config={},
+        generate=AsyncMock(return_value=types.SimpleNamespace(stop_reason="aborted", extra_fields={})),
+    )
+    stub._select_decode_peer_dispatch = types.MethodType(methods._select_decode_peer_dispatch, stub)
+    asyncio.run(methods._pd_dispatch(stub, [1, 2], {}, "req", session_id="session"))
+    client.acquire.assert_awaited_once_with("session", [1, 2])
+    if proxy is None:
+        stub._select_decode_peer.assert_called_once_with()
+    else:
+        stub._select_decode_peer.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["HYBRID", "COLOCATED"])
+@pytest.mark.parametrize("client_active", [None, False])
+def test_cache_lifecycle_skips_router_when_disabled_or_inactive(mode, client_active):
+    rollout_mode = types.SimpleNamespace(
+        HYBRID="hybrid",
+        COLOCATED="colocated",
+        STANDALONE="standalone",
+    )
+    methods = _load_functions(
+        SERVER,
+        ["wake_up", "sleep", "clear_kv_cache", "_clear_pd_router_cache"],
+        "vLLMHttpServer",
+        RolloutMode=rollout_mode,
+    )
+    clear_cache = AsyncMock(side_effect=AssertionError("inactive router must not be called"))
+    client = None if client_active is None else types.SimpleNamespace(active=client_active, clear_cache=clear_cache)
+    stub = types.SimpleNamespace(
+        node_rank=0,
+        rollout_mode=getattr(rollout_mode, mode),
+        config=types.SimpleNamespace(free_cache_engine=True),
+        _pd_router_client=client,
+        engine=types.SimpleNamespace(
+            wake_up=AsyncMock(),
+            reset_mm_cache=AsyncMock(),
+            reset_encoder_cache=AsyncMock(),
+        ),
+        _reset_prefix_cache=AsyncMock(),
+        _sleep_hybrid=AsyncMock(),
+        _engine_sleep=AsyncMock(),
+        _get_wake_up_tags=Mock(return_value=["weights"]),
+    )
+    stub._clear_pd_router_cache = types.MethodType(methods._clear_pd_router_cache, stub)
+    asyncio.run(methods.wake_up(stub, tags=["weights"]))
+    asyncio.run(methods.sleep(stub))
+    asyncio.run(methods.clear_kv_cache(stub))
+    clear_cache.assert_not_awaited()
+    stub.engine.wake_up.assert_awaited_once()
+    stub.engine.reset_mm_cache.assert_awaited_once_with()
+    stub.engine.reset_encoder_cache.assert_awaited_once_with()
+
+
+@pytest.mark.parametrize("mode", ["HYBRID", "COLOCATED"])
+def test_cache_lifecycle_clears_active_router(mode):
+    rollout_mode = types.SimpleNamespace(
+        HYBRID="hybrid",
+        COLOCATED="colocated",
+        STANDALONE="standalone",
+    )
+    methods = _load_functions(
+        SERVER,
+        ["wake_up", "sleep", "clear_kv_cache", "_clear_pd_router_cache"],
+        "vLLMHttpServer",
+        RolloutMode=rollout_mode,
+    )
+    clear_cache = AsyncMock()
+    stub = types.SimpleNamespace(
+        node_rank=0,
+        rollout_mode=getattr(rollout_mode, mode),
+        config=types.SimpleNamespace(free_cache_engine=True),
+        _pd_router_client=types.SimpleNamespace(active=True, clear_cache=clear_cache),
+        engine=types.SimpleNamespace(
+            wake_up=AsyncMock(),
+            reset_mm_cache=AsyncMock(),
+            reset_encoder_cache=AsyncMock(),
+        ),
+        _reset_prefix_cache=AsyncMock(),
+        _sleep_hybrid=AsyncMock(),
+        _engine_sleep=AsyncMock(),
+        _get_wake_up_tags=Mock(return_value=["weights"]),
+    )
+    stub._clear_pd_router_cache = types.MethodType(methods._clear_pd_router_cache, stub)
+    asyncio.run(methods.wake_up(stub, tags=["weights"]))
+    asyncio.run(methods.sleep(stub))
+    asyncio.run(methods.clear_kv_cache(stub))
+    assert clear_cache.await_count == 3
+
+
+def test_peer_setup_delegates_router_creation():
+    factory = AsyncMock(return_value=object())
+    setup = _load_functions(
+        SERVER,
+        ["set_pd_peer"],
+        "vLLMHttpServer",
+        PDDecodeRouterClient=types.SimpleNamespace(create=factory),
+    ).set_pd_peer
+    peers = [object(), object()]
+    stub = types.SimpleNamespace(_disaggregation_role="prefill", config=object())
+    asyncio.run(setup(stub, peers, 30000, "P0"))
+    factory.assert_awaited_once_with(peers, stub.config)
+    assert stub._pd_router_client is factory.return_value
+    assert stub._pd_decode_peers == peers
+
+
+def _router_create(**namespace):
+    return _load_functions(
+        "verl/workers/rollout/router.py",
+        ["create"],
+        "PDDecodeRouterClient",
+        is_valid_ipv6_address=lambda host: ip_address(host).version == 6,
+        **namespace,
+    ).create
+
+
+@pytest.mark.parametrize(
+    "custom,device",
+    [
+        ({"pd_decode_router_enabled": True, "pd_decode_router_config_path": "/rr.yaml"}, "npu"),
+        ({"pd_decode_router_config_path": "/router.yaml"}, "npu"),
+        (
+            {
+                "pd_decode_router_enabled": False,
+                "pd_decode_router_config_path": "/router.yaml",
+            },
+            "npu",
+        ),
+        (
+            {
+                "pd_decode_router_enabled": True,
+                "pd_decode_router_config_path": "/router.yaml",
+            },
+            "cuda",
+        ),
+        ({"pd_decode_router_enabled": True}, "npu"),
+        ({"pd_decode_router_enabled": True, "pd_decode_router_config_path": ""}, "npu"),
+    ],
+)
+def test_peer_setup_keeps_native_round_robin_unless_enabled_on_npu_with_custom_policy(custom, device):
+    factory = Mock()
+    device_check = Mock(return_value=device)
+    create = _router_create(
+        get_router_handle=factory,
+        load_router_config=lambda path: {"selector_class": "round_robin"},
+        get_device_name=device_check,
+    )
+    discover = AsyncMock()
+    peer = types.SimpleNamespace(get_server_address=types.SimpleNamespace(remote=discover))
+    assert asyncio.run(create(Mock(), [peer], types.SimpleNamespace(custom=custom))) is None
+    factory.assert_not_called()
+    discover.assert_not_awaited()
+    if custom.get("pd_decode_router_enabled", False) and custom.get("pd_decode_router_config_path"):
+        device_check.assert_called_once_with()
+    else:
+        device_check.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["config", "discovery", "actor"])
+def test_router_setup_failures_keep_native_selection(failure):
+    load = Mock(return_value={"router_class": "test.Router"})
+    discover = AsyncMock(return_value=("10.0.0.2", 8002))
+    factory = Mock()
+    {"config": load, "discovery": discover, "actor": factory}[failure].side_effect = ValueError("setup failed")
+    create = _router_create(get_router_handle=factory, load_router_config=load, get_device_name=lambda: "npu")
+    peer = types.SimpleNamespace(get_server_address=types.SimpleNamespace(remote=discover))
+    config = types.SimpleNamespace(custom={"pd_decode_router_enabled": True, "pd_decode_router_config_path": "/r.yaml"})
+    assert asyncio.run(create(Mock(), [peer], config)) is None
+    load.assert_called_once_with("/r.yaml")
+    assert discover.await_count == int(failure != "config")
+    assert factory.call_count == int(failure == "actor")
 
 
 @pytest.mark.parametrize("blocks", [None, [], (), [[]], [[], []], ([], [])])
@@ -774,10 +987,15 @@ def test_metrics_endpoints_cover_both_roles():
 
 
 def test_peer_setup_needs_no_router_or_http_discovery():
-    setup = _load_functions(SERVER, ["set_pd_peer"], "vLLMHttpServer").set_pd_peer
-    stub = types.SimpleNamespace(_disaggregation_role="prefill")
+    device_check = Mock()
+    client = types.SimpleNamespace()
+    client.create = types.MethodType(_router_create(get_device_name=device_check), client)
+    setup = _load_functions(SERVER, ["set_pd_peer"], "vLLMHttpServer", PDDecodeRouterClient=client).set_pd_peer
+    stub = types.SimpleNamespace(_disaggregation_role="prefill", config=types.SimpleNamespace(custom=None))
     peers = [object(), object()]
     asyncio.run(setup(stub, peers, 30000, "P0"))
+    device_check.assert_not_called()
+    assert stub._pd_router_client is None
     assert stub._pd_decode_peers == peers
     assert stub._pd_prefill_side_channel_port == 30000
     assert stub._pd_prefill_engine_id == "P0"
